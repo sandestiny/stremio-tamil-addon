@@ -2,12 +2,20 @@
 // Lists Tamil-language (original language = ta) movies and web series from TMDB.
 // Items that have an IMDb ID use it, so Cinemeta + your existing stream addons work.
 // Items without one use a "tmdb:" ID and get full details from this addon.
+// Streams: legal where-to-watch links (TMDB / JustWatch) for WATCH_REGION, plus YouTube trailers.
 
 const { addonBuilder, serveHTTP } = require("stremio-addon-sdk");
 
 const TMDB_KEY = (process.env.TMDB_API_KEY || "").trim();
 const PORT = Number(process.env.PORT) || 7000;
 const LANG = "ta"; // ISO 639-1 code for Tamil
+const WATCH_REGION = (process.env.WATCH_REGION || "SA").toUpperCase(); // country for where-to-watch
+const SUN_NXT = /sun\s*nxt/i;
+// TMDB often lists Sun NXT under India (IN) rather than your own country, so these are checked too.
+const SUN_REGIONS = [...new Set([
+  WATCH_REGION,
+  ...(process.env.SUN_NXT_REGIONS || "IN,AE,US,GB,SG,MY,CA,AU").split(",").map((r) => r.trim().toUpperCase()).filter(Boolean),
+])];
 const TMDB = "https://api.themoviedb.org/3";
 const IMG = "https://image.tmdb.org/t/p";
 const PAGE_SIZE = 20; // TMDB returns 20 results per page
@@ -67,14 +75,18 @@ const CATALOGS = {
 
 const manifest = {
   id: "community.tamil.movies.series",
-  version: "1.0.0",
+  version: "1.2.0",
   name: "Tamil Movies & Series",
   description:
     "Browse and search Tamil-language movies and web series (popular, new, top rated, by genre). " +
-    "Catalog data from TMDB; playback uses the stream addons you already have installed.",
-  resources: ["catalog", "meta"],
+    "Shows which streaming services carry each title (Sun NXT pinned first), plus trailers. " +
+    "Catalog data from TMDB; where-to-watch data by JustWatch.",
+  resources: [
+    "catalog",
+    { name: "meta", types: ["movie", "series"], idPrefixes: ["tmdb:"] },
+    { name: "stream", types: ["movie", "series"], idPrefixes: ["tt", "tmdb:"] },
+  ],
   types: ["movie", "series"],
-  idPrefixes: ["tmdb:"],
   catalogs: [
     ...Object.entries(CATALOGS).map(([id, c]) => ({
       type: c.type,
@@ -212,6 +224,87 @@ async function seriesMeta(id) {
   };
 }
 
+
+// ---------- where-to-watch streams ----------
+function providerUrl(name, title) {
+  const q = encodeURIComponent(title);
+  const n = name.toLowerCase();
+  if (n.startsWith("netflix")) return `https://www.netflix.com/search?q=${q}`;
+  if (n.includes("prime video") || n.includes("amazon prime")) return `https://www.primevideo.com/search?phrase=${q}`;
+  if (n.startsWith("youtube")) return `https://www.youtube.com/results?search_query=${q}`;
+  return null; // others fall back to TMDB's where-to-watch page
+}
+
+// Accepts tt123, tt123:1:2, tmdb:10, tmdb:10:1:2 — returns null for non-Tamil titles
+async function resolveTitle(type, id) {
+  const parts = id.split(":");
+  if (parts[0] === "tmdb") return { tmdbId: parts[1], isEpisode: parts.length > 2 };
+  const found = await cached(`find:${parts[0]}`, 24 * 7 * HOUR, () =>
+    tmdb(`/find/${parts[0]}`, { external_source: "imdb_id" })
+  );
+  const hit = type === "movie" ? found.movie_results?.[0] : found.tv_results?.[0];
+  if (!hit || hit.original_language !== LANG) return null;
+  return { tmdbId: hit.id, isEpisode: parts.length > 1 };
+}
+
+async function buildStreams(type, id) {
+  const t = await resolveTitle(type, id);
+  if (!t) return [];
+  const kind = kindOf(type);
+  const d = await tmdb(`/${kind}/${t.tmdbId}`, {
+    append_to_response: "watch/providers,videos",
+    include_video_language: "ta,en,null",
+  });
+  const title = d.title || d.name;
+  const region = d["watch/providers"]?.results?.[WATCH_REGION];
+  const tmdbPage = region?.link || `https://www.themoviedb.org/${kind}/${d.id}/watch?locale=${WATCH_REGION}`;
+  const streams = [];
+  const seen = new Set();
+  // Sun NXT first: your own region, then the others in SUN_REGIONS
+  const allRegions = d["watch/providers"]?.results || {};
+  const labels = { flatrate: "Subscription", free: "Free", ads: "Free with ads", rent: "Rent", buy: "Buy" };
+  sunSearch: for (const r of SUN_REGIONS) {
+    for (const key of Object.keys(labels)) {
+      const offer = (allRegions[r]?.[key] || []).find((p) => SUN_NXT.test(p.provider_name || ""));
+      if (!offer) continue;
+      const note = r === WATCH_REGION
+        ? `${labels[key]} · ${r}`
+        : `${labels[key]} · listed for ${r}, not ${WATCH_REGION}\nCatalogue may differ in your country`;
+      const text = `${note}\nOpens outside Stremio`;
+      streams.push({ name: "▶ Sun NXT", title: text, description: text, externalUrl: allRegions[r].link || tmdbPage });
+      seen.add(offer.provider_id);
+      break sunSearch;
+    }
+  }
+  const offers = [["flatrate", "Subscription"], ["free", "Free"], ["ads", "Free with ads"], ["rent", "Rent"], ["buy", "Buy"]];
+  for (const [key, label] of offers) {
+    for (const p of region?.[key] || []) {
+      if (seen.has(p.provider_id)) continue; // list each service once, best offer first
+      seen.add(p.provider_id);
+      const text = `${label} · ${WATCH_REGION}\nOpens outside Stremio`;
+      streams.push({
+        name: `▶ ${p.provider_name}`,
+        title: text,
+        description: text,
+        externalUrl: providerUrl(p.provider_name, title) || tmdbPage,
+      });
+    }
+  }
+  if (!streams.length) {
+    const text = `Not on a streaming service in ${WATCH_REGION} yet\nTap to check TMDB`;
+    streams.push({ name: "ℹ Where to watch", title: text, description: text, externalUrl: tmdbPage });
+  }
+  if (!t.isEpisode) {
+    const vids = (d.videos?.results || []).filter((v) => v.site === "YouTube");
+    const tr =
+      vids.find((v) => v.type === "Trailer" && v.official) ||
+      vids.find((v) => v.type === "Trailer") ||
+      vids.find((v) => v.type === "Teaser");
+    if (tr) streams.push({ ytId: tr.key, name: "🎬 Trailer", title: tr.name, description: tr.name });
+  }
+  return streams;
+}
+
 // ---------- handlers ----------
 const builder = new addonBuilder(manifest);
 
@@ -246,6 +339,16 @@ builder.defineMetaHandler(async ({ type, id }) => {
   } catch (e) {
     console.error("meta error:", e.message);
     return { meta: null };
+  }
+});
+
+builder.defineStreamHandler(async ({ type, id }) => {
+  try {
+    const streams = await cached(`stream:${type}:${id}`, 12 * HOUR, () => buildStreams(type, id));
+    return { streams, cacheMaxAge: 12 * 3600 };
+  } catch (e) {
+    console.error("stream error:", e.message);
+    return { streams: [] };
   }
 });
 
